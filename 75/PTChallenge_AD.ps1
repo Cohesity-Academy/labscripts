@@ -330,10 +330,20 @@ function Get-AllAgents {
 }
 
 # ---- Windows agent version ----
-function Get-VersionTriple {
-    # "6.8.1_u3" / "7.3.2.1234" / "7.3.2_release-..." -> "6.8.1" / "7.3.2"
+function ConvertTo-AgentVersion {
+    # Normalises the different version formats to a comparable [version]:
+    #   cluster "7.5_release-2026..."  -> 7.5.0
+    #   cluster "6.8.1_u3_release-..." -> 6.8.1
+    #   Windows agent "6.800.100.0"    -> 6.8.1   (the agent scales minor and patch by 100)
     param([string]$Text)
-    if ($Text -match '^\s*(\d+)\.(\d+)\.(\d+)') { return "$($Matches[1]).$($Matches[2]).$($Matches[3])" }
+    if ($Text -match '^\s*(\d+)(?:\.(\d+))?(?:\.(\d+))?') {
+        $major = [int]$Matches[1]
+        $minor = if ($Matches[2]) { [int]$Matches[2] } else { 0 }
+        $patch = if ($Matches[3]) { [int]$Matches[3] } else { 0 }
+        if ($minor -ge 100 -and $minor % 100 -eq 0) { $minor = $minor / 100 }
+        if ($patch -ge 100 -and $patch % 100 -eq 0) { $patch = $patch / 100 }
+        return [version]::new($major, $minor, $patch)
+    }
     return $null
 }
 
@@ -349,24 +359,36 @@ function Get-InstalledWindowsAgentVersion {
     }
 }
 
-function Test-WindowsAgentCurrent {
-    # True only when the agent service is running AND the agent matches what the cluster ships.
-    $svc = Invoke-Command -ComputerName $WindowsServer -ScriptBlock { Get-Service -Name 'CohesityAgent' -ErrorAction SilentlyContinue }
-    if (-not ($svc -and $svc.Status -eq 'Running')) { return $false }
+function Get-WindowsAgentStatus {
+    $svc     = Invoke-Command -ComputerName $WindowsServer -ScriptBlock { Get-Service -Name 'CohesityAgent' -ErrorAction SilentlyContinue }
+    $running = [bool]($svc -and $svc.Status -eq 'Running')
 
-    # 1. installed version vs the cluster software version
-    $want = Get-VersionTriple (((Invoke-CohesityApi -Path 'cluster').clusterSoftwareVersion).Split('_')[0])
-    $have = Get-VersionTriple (Get-InstalledWindowsAgentVersion)
-    if ($want -and $have -and $have -ne $want) { return $false }
+    $clusterText   = [string](Invoke-CohesityApi -Path 'cluster').clusterSoftwareVersion
+    $installedText = [string](Get-InstalledWindowsAgentVersion)
+    $want = ConvertTo-AgentVersion ($clusterText.Split('_')[0])
+    $have = ConvertTo-AgentVersion $installedText
 
-    # 2. the cluster's own opinion, once this server is registered as a source
+    # the cluster's own verdict, available once this server is registered as a source
+    $flag = $null
     $node = Get-SourceByName 'kPhysical' $WindowsServer
     if ($node) {
         $agent = @($node.protectionSource.physicalProtectionSource.agents) | Select-Object -First 1
-        if ($agent -and $agent.upgradability -eq 'kUpgradable') { return $false }
+        if ($agent) { $flag = [string]$agent.upgradability }
     }
-    return $true
+
+    $current = $running
+    if ($running) {
+        if     ($flag -in @('kCurrent', 'kNonUpgradableAgentIsNewer'))                                   { $current = $true }
+        elseif ($flag -in @('kUpgradable', 'kNonUpgradableAgentIsOld', 'kNonUpgradableInvalidVersion'))  { $current = $false }
+        elseif ($want -and $have)                                                                        { $current = ($have -ge $want) }
+    }
+    [pscustomobject]@{
+        Running = $running; Installed = $installedText; InstalledParsed = $have
+        Cluster = $clusterText; ClusterParsed = $want; ClusterFlag = $flag; Current = $current
+    }
 }
+
+function Test-WindowsAgentCurrent { (Get-WindowsAgentStatus).Current }
 
 # ---- jobs ----
 function New-NasJob {
@@ -577,9 +599,13 @@ function Invoke-LabDeployment {
         } -Action { Install-LinuxAgent } -TimeoutSec 120 -IntervalSec 10
 
         # ---- 4. Windows agent ---------------------------------------------------
-        $clusterVersion = ((Invoke-CohesityApi -Path 'cluster').clusterSoftwareVersion)
-        $installed      = try { Get-InstalledWindowsAgentVersion } catch { "unreadable ($($_.Exception.Message))" }
-        Write-Log "Windows agent on ${WindowsServer}: installed '$installed', cluster software '$clusterVersion'"
+        try {
+            $st = Get-WindowsAgentStatus
+            Write-Log ("Windows agent on ${WindowsServer}: installed '$($st.Installed)' (= $($st.InstalledParsed)), " +
+                       "cluster software '$($st.Cluster)' (= $($st.ClusterParsed)), cluster flag '$($st.ClusterFlag)', " +
+                       "service running: $($st.Running), up to date: $($st.Current)")
+        }
+        catch { Write-Log "Windows agent status could not be read: $($_.Exception.Message)" 'WARN' }
 
         Invoke-Step -Name "Install or upgrade Cohesity agent on $WindowsServer" -Verify {
             Test-WindowsAgentCurrent
