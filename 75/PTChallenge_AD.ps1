@@ -277,8 +277,13 @@ function Get-VcenterVms {
     $walk = $null
     $walk = {
         param($n)
-        [void]$out.Add($n)
-        foreach ($c in @($n.nodes)) { if ($c) { & $walk $c } }
+        # PS 5.1 can hand back a group of nodes as one wrapped item; unwrap before use.
+        foreach ($item in @($n)) {
+            if ($null -eq $item) { continue }
+            if ($item -is [System.Array]) { & $walk $item; continue }
+            if ($null -ne $item.protectionSource) { [void]$out.Add($item) }
+            foreach ($c in @($item.nodes)) { if ($null -ne $c) { & $walk $c } }
+        }
     }
     & $walk $vc
     $out | Where-Object {
@@ -454,7 +459,7 @@ function New-VmwareJob {
     if (-not $sd)      { throw "Storage domain '$StorageDomainName' not found" }
     if (-not $vcenter) { throw "vCenter '$VcenterHost' is not registered" }
     $vcId = $vcenter.protectionSource.id
-    $ids  = @(Get-VcenterVms $VmNamePattern | ForEach-Object { [long]$_.protectionSource.id } | Sort-Object -Unique)
+    $ids  = @(Get-VcenterVms $VmNamePattern | ForEach-Object { @($_.protectionSource.id) | ForEach-Object { [long]$_ } } | Sort-Object -Unique)
     if ($ids.Count -eq 0) { throw "No VMs matching '$VmNamePattern' found" }
     if (@($policy).Count -ne 1) { throw "Expected one policy named '$PolicyName', found $(@($policy).Count)" }
     if (@($sd).Count -ne 1)     { throw "Expected one storage domain named '$StorageDomainName', found $(@($sd).Count)" }
