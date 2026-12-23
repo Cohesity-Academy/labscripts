@@ -28,6 +28,12 @@ try {
     $matches22=@($doc.SelectNodes("//*[local-name()='DesktopApplicationTile']") | Where-Object { $_.DesktopApplicationLinkPath -eq $link })
     if ($doc.DocumentElement.LocalName -ne 'LayoutModificationTemplate' -or $matches22.Count -ne 1) { throw 'Unexpected Start XML or missing SSMS 22 tile.' }
     Move-Item -LiteralPath $temp -Destination $layout -Force
+
+    # Allow the student to read the layout moved from SYSTEM's temp folder.
+    & icacls.exe 'C:\Temp' /grant "*${sid}:(RX)" | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'Cannot grant Coh-Student access to C:\Temp.' }
+    & icacls.exe $layout /grant "*${sid}:(R)" | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'Cannot grant Coh-Student read access to the Start layout.' }
 } finally {
     Remove-Item -LiteralPath $temp -Force -ErrorAction SilentlyContinue
 }
@@ -57,29 +63,3 @@ if (!(Test-Path "Registry::HKEY_USERS\$sid")) {
     & reg.exe load "HKU\$mount" $dat
     if ($LASTEXITCODE) { throw 'Cannot load student registry hive.' }
     $loaded=$true
-}
-try {
-    $trust="HKU\$mount\Software\Microsoft\Windows\CurrentVersion\WinTrust\Trust Providers\Software Publishing"
-    & reg.exe add $trust /v State /t REG_DWORD /d 146944 /f
-    if ($LASTEXITCODE) { throw 'Cannot set student WinTrust State.' }
-    $key="HKU\$mount\Software\Policies\Microsoft\Windows\Explorer"
-    foreach ($pair in @(@('StartLayoutFile','REG_SZ',$layout),@('LockedStartLayout','REG_DWORD','1'))) {
-        & reg.exe add $key /v $pair[0] /t $pair[1] /d $pair[2] /f
-        if ($LASTEXITCODE) { throw "Failed to set $($pair[0])" }
-    }
-} finally {
-    if ($loaded) {
-        & reg.exe unload "HKU\$mount"
-        if ($LASTEXITCODE) { throw 'Student registry hive failed to unload.' }
-    }
-}
-
-$old = Get-ScheduledTask -TaskPath '\' | Where-Object { $_.TaskName -eq 'Fix SSMS' }
-if ($old) {
-    if (@($old.Actions).Count -ne 1 -or $old.Actions[0].Arguments -notlike "*$StudentProfile\documents\scripts\ssmsfix.ps1*") {
-        throw 'Unexpected Fix SSMS task. Review it before rebooting.'
-    }
-    Unregister-ScheduledTask -TaskName 'Fix SSMS' -TaskPath '\' -Confirm:$false
-}
-Write-Output "SSMS settings applied to $StudentProfile. Layout saved at $layout. Ready for external reboot."
-exit 0
