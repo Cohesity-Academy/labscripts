@@ -138,7 +138,10 @@ function Invoke-Step {
         $deadline = (Get-Date).AddSeconds($TimeoutSec)
         do {
             try   { if ([bool](& $Verify)) { Write-Log '  verified'; return } }
-            catch { $lastErr = $_.Exception.Message }
+            catch {
+                if ($_.Exception.Message -ne $lastErr) { Write-Log "  check error: $($_.Exception.Message)" 'WARN' }
+                $lastErr = $_.Exception.Message
+            }
             Start-Sleep -Seconds $IntervalSec
         } while ((Get-Date) -lt $deadline)
         Write-Log "  not verified within $TimeoutSec seconds" 'WARN'
@@ -257,6 +260,25 @@ function Get-SourceNodes {
 function Get-SourceByName {
     param([string]$Environment, [string]$Name)
     Get-SourceNodes $Environment | Where-Object { $_.protectionSource.name -ieq $Name } | Select-Object -First 1
+}
+
+function Get-VcenterVms {
+    # VMs under the registered vCenter, read from its source tree (the same data the UI shows).
+    param([string]$NamePattern = '.')
+    $vc = Get-SourceByName 'kVMware' $VcenterHost
+    if (-not $vc) { return }
+    $out = New-Object System.Collections.ArrayList
+    $walk = $null
+    $walk = {
+        param($n)
+        [void]$out.Add($n)
+        foreach ($c in @($n.nodes)) { if ($c) { & $walk $c } }
+    }
+    & $walk $vc
+    $out | Where-Object {
+        $type = $_.protectionSource.vmWareProtectionSource.type
+        ((-not $type) -or $type -eq 'kVirtualMachine') -and $_.protectionSource.name -match $NamePattern
+    }
 }
 
 function Get-JobId {
@@ -426,8 +448,7 @@ function New-VmwareJob {
     if (-not $sd)      { throw "Storage domain '$StorageDomainName' not found" }
     if (-not $vcenter) { throw "vCenter '$VcenterHost' is not registered" }
     $vcId = $vcenter.protectionSource.id
-    $vms  = Expand-ApiList (Invoke-CohesityApi -Path "protectionSources/virtualMachines?vCenterId=$vcId")
-    $ids  = @($vms | Where-Object { $_.name -match $VmNamePattern } | ForEach-Object { $_.id })
+    $ids  = @(Get-VcenterVms $VmNamePattern | ForEach-Object { $_.protectionSource.id })
     if ($ids.Count -eq 0) { throw "No VMs matching '$VmNamePattern' found" }
 
     $job = @{
@@ -678,10 +699,11 @@ function Invoke-LabDeployment {
 
         # ---- 8. Protection jobs -------------------------------------------------------
         Invoke-Step -Name 'Wait for web_server and app_server VMs to be discovered' -Verify {
-            $vc  = Get-SourceByName 'kVMware' $VcenterHost
-            $vms = Expand-ApiList (Invoke-CohesityApi -Path "protectionSources/virtualMachines?vCenterId=$($vc.protectionSource.id)")
-            [bool]($vms | Where-Object { $_.name -match 'web_server' }) -and [bool]($vms | Where-Object { $_.name -match 'app_server' })
-        } -Action { } -TimeoutSec 900 -IntervalSec 15 -MaxAttempts 1
+            [bool](@(Get-VcenterVms 'web_server').Count -ge 1 -and @(Get-VcenterVms 'app_server').Count -ge 1)
+        } -Action {
+            $all = @(Get-VcenterVms '.')
+            Write-Log ("  vCenter $VcenterHost currently shows $($all.Count) VM(s): " + ((@($all | Select-Object -First 12 | ForEach-Object { $_.protectionSource.name })) -join ', '))
+        } -TimeoutSec 900 -IntervalSec 15 -MaxAttempts 1
 
         Invoke-Step -Name 'Create job Prod-Virtual-Protect-1' -Verify {
             [bool](Get-JobId 'Prod-Virtual-Protect-1')
