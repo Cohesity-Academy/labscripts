@@ -12,7 +12,7 @@
       1.  DNS A records for the ESXi hosts and vCenters
       2.  Wait for the cluster to finish starting services
       3.  Install the Cohesity Linux agent on the NFS server (Posh-SSH)
-      4.  Install the Cohesity Windows agent on the AD server
+      4.  Install or upgrade the Cohesity Windows agent on the AD server (checked against the cluster version)
       5.  Create the datasecurity and security users, set Bronze policy retries to 0
           (as datasecurity), create the Domain Admins group
       6.  Register vCenter, the Windows server, the SMB share and the NFS share
@@ -329,6 +329,45 @@ function Get-AllAgents {
     }
 }
 
+# ---- Windows agent version ----
+function Get-VersionTriple {
+    # "6.8.1_u3" / "7.3.2.1234" / "7.3.2_release-..." -> "6.8.1" / "7.3.2"
+    param([string]$Text)
+    if ($Text -match '^\s*(\d+)\.(\d+)\.(\d+)') { return "$($Matches[1]).$($Matches[2]).$($Matches[3])" }
+    return $null
+}
+
+function Get-InstalledWindowsAgentVersion {
+    Invoke-Command -ComputerName $WindowsServer -ScriptBlock {
+        $keys = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*'
+        $app = Get-ItemProperty $keys -ErrorAction SilentlyContinue |
+            Where-Object { $_.DisplayName -like '*Cohesity*Agent*' } | Select-Object -First 1
+        if ($app -and $app.DisplayVersion) { return [string]$app.DisplayVersion }
+        $svc = Get-CimInstance Win32_Service -Filter "Name='CohesityAgent'" -ErrorAction SilentlyContinue
+        if ($svc -and $svc.PathName -match '^"?([^"]+?\.exe)') { return [string](Get-Item $Matches[1]).VersionInfo.ProductVersion }
+        return $null
+    }
+}
+
+function Test-WindowsAgentCurrent {
+    # True only when the agent service is running AND the agent matches what the cluster ships.
+    $svc = Invoke-Command -ComputerName $WindowsServer -ScriptBlock { Get-Service -Name 'CohesityAgent' -ErrorAction SilentlyContinue }
+    if (-not ($svc -and $svc.Status -eq 'Running')) { return $false }
+
+    # 1. installed version vs the cluster software version
+    $want = Get-VersionTriple (((Invoke-CohesityApi -Path 'cluster').clusterSoftwareVersion).Split('_')[0])
+    $have = Get-VersionTriple (Get-InstalledWindowsAgentVersion)
+    if ($want -and $have -and $have -ne $want) { return $false }
+
+    # 2. the cluster's own opinion, once this server is registered as a source
+    $node = Get-SourceByName 'kPhysical' $WindowsServer
+    if ($node) {
+        $agent = @($node.protectionSource.physicalProtectionSource.agents) | Select-Object -First 1
+        if ($agent -and $agent.upgradability -eq 'kUpgradable') { return $false }
+    }
+    return $true
+}
+
 # ---- jobs ----
 function New-NasJob {
     param([string]$Name, [string]$MountPath, [switch]$EnableIndexing)
@@ -538,11 +577,12 @@ function Invoke-LabDeployment {
         } -Action { Install-LinuxAgent } -TimeoutSec 120 -IntervalSec 10
 
         # ---- 4. Windows agent ---------------------------------------------------
-        Invoke-Step -Name "Install Cohesity agent on $WindowsServer" -Verify {
-            $svc = Invoke-Command -ComputerName $WindowsServer -ScriptBlock {
-                Get-Service | Where-Object { $_.Name -like '*Cohesity*' -or $_.DisplayName -like '*Cohesity*' }
-            }
-            [bool]($svc | Where-Object { $_.Status -eq 'Running' })
+        $clusterVersion = ((Invoke-CohesityApi -Path 'cluster').clusterSoftwareVersion)
+        $installed      = try { Get-InstalledWindowsAgentVersion } catch { "unreadable ($($_.Exception.Message))" }
+        Write-Log "Windows agent on ${WindowsServer}: installed '$installed', cluster software '$clusterVersion'"
+
+        Invoke-Step -Name "Install or upgrade Cohesity agent on $WindowsServer" -Verify {
+            Test-WindowsAgentCurrent
         } -Action {
             $agentFile = "Cohesity_Agent_$(Get-ClusterVersion)_Win_x64_Installer.exe"
             $local     = Join-Path 'C:\Packages' $agentFile
