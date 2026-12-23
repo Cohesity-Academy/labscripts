@@ -205,7 +205,13 @@ function Invoke-CohesityApi {
     catch {
         # PS 5.1 puts the server's response body in ErrorDetails.Message
         $detail = if ($_.ErrorDetails -and $_.ErrorDetails.Message) { $_.ErrorDetails.Message } else { '' }
-        throw "Cohesity API $Method $Path failed: $($_.Exception.Message) $detail"
+        $sent = ''
+        if ($null -ne $Body -and $Path -notmatch 'accessTokens|remoteClusters|users|register|external-targets') {
+            $json = $Body | ConvertTo-Json -Depth 20 -Compress
+            if ($json.Length -gt 1500) { $json = $json.Substring(0, 1500) + '...' }
+            $sent = " | request body: $json"
+        }
+        throw "Cohesity API $Method $Path failed: $($_.Exception.Message) $detail$sent"
     }
 }
 
@@ -448,8 +454,11 @@ function New-VmwareJob {
     if (-not $sd)      { throw "Storage domain '$StorageDomainName' not found" }
     if (-not $vcenter) { throw "vCenter '$VcenterHost' is not registered" }
     $vcId = $vcenter.protectionSource.id
-    $ids  = @(Get-VcenterVms $VmNamePattern | ForEach-Object { $_.protectionSource.id })
+    $ids  = @(Get-VcenterVms $VmNamePattern | ForEach-Object { [long]$_.protectionSource.id } | Sort-Object -Unique)
     if ($ids.Count -eq 0) { throw "No VMs matching '$VmNamePattern' found" }
+    if (@($policy).Count -ne 1) { throw "Expected one policy named '$PolicyName', found $(@($policy).Count)" }
+    if (@($sd).Count -ne 1)     { throw "Expected one storage domain named '$StorageDomainName', found $(@($sd).Count)" }
+    Write-Log "  job '$Name': policy $($policy.id), storage domain $($sd.id), vCenter source $vcId, VM ids $($ids -join ',')"
 
     $job = @{
         name           = $Name
