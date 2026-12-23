@@ -12,7 +12,7 @@
       1.  DNS A records for the ESXi hosts and vCenters
       2.  Wait for the cluster to finish starting services
       3.  Install the Cohesity Linux agent on the NFS server (Posh-SSH)
-      4.  Install or upgrade the Cohesity Windows agent on the AD server (checked against the cluster version)
+      4.  Install or upgrade the Cohesity Windows agent on the AD server (major.minor checked against the cluster version)
       5.  Create the datasecurity and security users, set Bronze policy retries to 0
           (as datasecurity), create the Domain Admins group
       6.  Register vCenter, the Windows server, the SMB share and the NFS share
@@ -331,18 +331,16 @@ function Get-AllAgents {
 
 # ---- Windows agent version ----
 function ConvertTo-AgentVersion {
-    # Normalises the different version formats to a comparable [version]:
-    #   cluster "7.5_release-2026..."  -> 7.5.0
-    #   cluster "6.8.1_u3_release-..." -> 6.8.1
-    #   Windows agent "6.800.100.0"    -> 6.8.1   (the agent scales minor and patch by 100)
+    # Only the first two numbers matter (major.minor):
+    #   cluster "7.5_release-2026..."  -> 7.5
+    #   cluster "6.8.1_u3_release-..." -> 6.8
+    #   Windows agent "6.800.100.0"    -> 6.8   (the agent reports the minor number x 100)
     param([string]$Text)
-    if ($Text -match '^\s*(\d+)(?:\.(\d+))?(?:\.(\d+))?') {
+    if ($Text -match '^\s*(\d+)(?:\.(\d+))?') {
         $major = [int]$Matches[1]
         $minor = if ($Matches[2]) { [int]$Matches[2] } else { 0 }
-        $patch = if ($Matches[3]) { [int]$Matches[3] } else { 0 }
         if ($minor -ge 100 -and $minor % 100 -eq 0) { $minor = $minor / 100 }
-        if ($patch -ge 100 -and $patch % 100 -eq 0) { $patch = $patch / 100 }
-        return [version]::new($major, $minor, $patch)
+        return [version]::new($major, $minor)
     }
     return $null
 }
@@ -368,23 +366,13 @@ function Get-WindowsAgentStatus {
     $want = ConvertTo-AgentVersion ($clusterText.Split('_')[0])
     $have = ConvertTo-AgentVersion $installedText
 
-    # the cluster's own verdict, available once this server is registered as a source
-    $flag = $null
-    $node = Get-SourceByName 'kPhysical' $WindowsServer
-    if ($node) {
-        $agent = @($node.protectionSource.physicalProtectionSource.agents) | Select-Object -First 1
-        if ($agent) { $flag = [string]$agent.upgradability }
-    }
-
+    # current = service running and the agent's major.minor is not older than the cluster's
     $current = $running
-    if ($running) {
-        if     ($flag -in @('kCurrent', 'kNonUpgradableAgentIsNewer'))                                   { $current = $true }
-        elseif ($flag -in @('kUpgradable', 'kNonUpgradableAgentIsOld', 'kNonUpgradableInvalidVersion'))  { $current = $false }
-        elseif ($want -and $have)                                                                        { $current = ($have -ge $want) }
-    }
+    if ($running -and $want -and $have) { $current = ($have -ge $want) }
+
     [pscustomobject]@{
         Running = $running; Installed = $installedText; InstalledParsed = $have
-        Cluster = $clusterText; ClusterParsed = $want; ClusterFlag = $flag; Current = $current
+        Cluster = $clusterText; ClusterParsed = $want; Current = $current
     }
 }
 
@@ -602,7 +590,7 @@ function Invoke-LabDeployment {
         try {
             $st = Get-WindowsAgentStatus
             Write-Log ("Windows agent on ${WindowsServer}: installed '$($st.Installed)' (= $($st.InstalledParsed)), " +
-                       "cluster software '$($st.Cluster)' (= $($st.ClusterParsed)), cluster flag '$($st.ClusterFlag)', " +
+                       "cluster software '$($st.Cluster)' (= $($st.ClusterParsed)), " +
                        "service running: $($st.Running), up to date: $($st.Current)")
         }
         catch { Write-Log "Windows agent status could not be read: $($_.Exception.Message)" 'WARN' }
