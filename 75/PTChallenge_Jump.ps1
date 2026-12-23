@@ -1,4 +1,4 @@
-﻿#Requires -Version 5.1
+#Requires -Version 5.1
 <#
 .SYNOPSIS
     Single-script setup for the Cohesity PT Challenge jump host (Windows PowerShell 5.1,
@@ -75,6 +75,8 @@ function Invoke-Step {
     <#  Each attempt: check $Verify first (skip if already done), run $Action, then poll
         $Verify until it returns $true or $TimeoutSec expires. If the action throws or the
         check never passes, wait $RetryDelaySec and try again, up to $MaxAttempts times.
+        NOTE: the scriptblocks run inside this function, so loop variables in the caller must
+        not be named Name, Action, Verify, TimeoutSec, IntervalSec, MaxAttempts or RetryDelaySec.
         Throws when every attempt has failed.                                           #>
     param(
         [Parameter(Mandatory)][string]$Name,
@@ -101,7 +103,14 @@ function Invoke-Step {
             return
         }
 
-        try { & $Action }
+        try {
+            # Errors from some cmdlets (e.g. the DNS ones) are non-terminating; capture and log them too.
+            $out = & $Action 2>&1
+            foreach ($item in @($out)) {
+                if ($item -is [System.Management.Automation.ErrorRecord]) { Write-Log "  action error: $($item.Exception.Message)" 'WARN' }
+                elseif ($null -ne $item) { $item }
+            }
+        }
         catch {
             $lastErr = $_.Exception.Message
             Write-Log "  action failed: $lastErr" 'WARN'
