@@ -1,4 +1,4 @@
-﻿#Requires -Version 5.1
+#Requires -Version 5.1
 <#
 .SYNOPSIS
     Single-script setup for the Cohesity PT Challenge lab (Windows PowerShell 5.1,
@@ -92,6 +92,8 @@ function Invoke-Step {
     <#  Each attempt: check $Verify first (skip if already done), run $Action, then poll
         $Verify until it returns $true or $TimeoutSec expires. If the action throws or the
         check never passes, wait $RetryDelaySec and try again, up to $MaxAttempts times.
+        NOTE: the scriptblocks run inside this function, so loop variables in the caller must
+        not be named Name, Action, Verify, TimeoutSec, IntervalSec, MaxAttempts or RetryDelaySec.
         Throws when every attempt has failed (or only warns with -Optional).            #>
     param(
         [Parameter(Mandatory)][string]$Name,
@@ -119,7 +121,14 @@ function Invoke-Step {
             return
         }
 
-        try { & $Action }
+        try {
+            # Errors from some cmdlets (e.g. the DNS ones) are non-terminating; capture and log them too.
+            $out = & $Action 2>&1
+            foreach ($item in @($out)) {
+                if ($item -is [System.Management.Automation.ErrorRecord]) { Write-Log "  action error: $($item.Exception.Message)" 'WARN' }
+                elseif ($null -ne $item) { $item }
+            }
+        }
         catch {
             $lastErr = $_.Exception.Message
             Write-Log "  action failed: $lastErr" 'WARN'
@@ -501,12 +510,12 @@ function Invoke-LabDeployment {
             'ESXi-Host1'  = '10.0.122.61'; 'ESXi-Host2'  = '10.0.122.62'; 'VCSA'        = '10.0.122.60'
             'ESXi-Host3'  = '10.0.121.61'; 'ESXi-Host4'  = '10.0.121.62'; 'VCSA-Remote' = '10.0.121.60'
         }
-        foreach ($name in $dnsRecords.Keys) {
-            $ip = $dnsRecords[$name]
-            Invoke-Step -Name "DNS A record $name.$zone -> $ip" -Verify {
-                Test-DnsA -Zone $zone -Name $name -Ip $ip
+        foreach ($recordName in $dnsRecords.Keys) {
+            $ip = $dnsRecords[$recordName]
+            Invoke-Step -Name "DNS A record $recordName.$zone -> $ip" -Verify {
+                Test-DnsA -Zone $zone -Name $recordName -Ip $ip
             } -Action {
-                Add-DnsServerResourceRecordA -Name $name -ZoneName $zone -IPv4Address $ip
+                Add-DnsServerResourceRecordA -Name $recordName -ZoneName $zone -IPv4Address $ip -ErrorAction Stop
             } -TimeoutSec 30 -IntervalSec 3
         }
 
@@ -666,13 +675,13 @@ function Invoke-LabDeployment {
         Invoke-Step -Name 'Remove PTR record 90 in 1.168.192.in-addr.arpa' -Verify {
             -not [bool](Get-DnsServerResourceRecord -ZoneName '1.168.192.in-addr.arpa' -Name '90' -RRType PTR -ErrorAction SilentlyContinue)
         } -Action {
-            Remove-DnsServerResourceRecord -ZoneName '1.168.192.in-addr.arpa' -Name '90' -RRType PTR -Force
+            Remove-DnsServerResourceRecord -ZoneName '1.168.192.in-addr.arpa' -Name '90' -RRType PTR -Force -ErrorAction Stop
         } -TimeoutSec 30 -IntervalSec 3
 
         Invoke-Step -Name "Remove A record nfs-server-1.$zone" -Verify {
             -not [bool](Get-DnsServerResourceRecord -ZoneName $zone -Name 'nfs-server-1' -RRType A -ErrorAction SilentlyContinue)
         } -Action {
-            Remove-DnsServerResourceRecord -ZoneName $zone -Name 'nfs-server-1' -RRType A -Force
+            Remove-DnsServerResourceRecord -ZoneName $zone -Name 'nfs-server-1' -RRType A -Force -ErrorAction Stop
         } -TimeoutSec 30 -IntervalSec 3
 
         Write-Log 'ALL STEPS COMPLETED AND VERIFIED'
